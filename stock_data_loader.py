@@ -149,9 +149,102 @@ def download_data(tickers, start_date=None, end_date=None, cache_dir="data_cache
         df['F_L_60'] = df['Low'] / (df['MA60'] + eps)
         df['F_V_60'] = df['Volume'] / (df['VolMA60'] + eps)
         
-        data_frames[ticker] = df
+        # Use shared preprocessing
+        features = preprocess_dataframe(df)
+        if features is None:
+             continue
+        
+        # We need to reconstruct the dataframe to store it? 
+        # Actually download_data returns the DF with features added in the original code.
+        # But for the dataloader we just need valid DFs or features.
+        # Let's keep the original "mutate DF in place" logic for download_data to avoid breaking changes, 
+        # OR just call the new function and assign columns back? 
+        # The original code acted on 'df' and returned it.
+        # Let's just define the function above and LEAVE download_data logic mostly alone but cleaner?
+        # Or better: make download_data use preprocess_dataframe AND assign columns back.
+        
+        # Simpler: Just Paste the new function definition. 
+        # And I won't change download_data deep logic to avoid breaking variable scoping unless I rewrite it.
+        # For this edit, I will just append the function after download_data and BEFORE StockDataset.
+        # Wait, I am replacing line 154 which is `return data_frames`.
+        # I actually want to INSERT the function.
+
             
     return data_frames
+
+def preprocess_dataframe(df, override_last_close=None):
+    """
+    Transforms a raw OHLCV DataFrame into the (T, 12) feature tensor expected by the model.
+    override_last_close: If set, replaces the last 'Close' price with this value 
+                         AFTER MA calculation but BEFORE normalization.
+                         This allows strictly "Current Price / Old MA" features.
+    Returns: numpy array of shape (N, 12) or None if insufficient data.
+    """
+    # Ensure numeric
+    cols = ['Open', 'High', 'Low', 'Close', 'Volume']
+    for c in cols:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors='coerce')
+    
+    df = df.dropna(subset=['Close', 'Volume'])
+    
+    # 1. MAs for Price
+    df['MA5'] = df['Close'].rolling(window=5).mean()
+    df['MA20'] = df['Close'].rolling(window=20).mean()
+    df['MA60'] = df['Close'].rolling(window=60).mean()
+    
+    # 2. MAs for Volume
+    df['VolMA5'] = df['Volume'].rolling(window=5).mean()
+    df['VolMA20'] = df['Volume'].rolling(window=20).mean()
+    df['VolMA60'] = df['Volume'].rolling(window=60).mean()
+    
+    df = df.dropna()
+    
+    if len(df) < 60: # Need at least one window of 60
+        return None
+        
+    # Optional: Override last close for inference (Live Price)
+    # We do this AFTER rolling calc (so MAs reflect history) but BEFORE feature ratio calc
+    if override_last_close is not None and override_last_close > 0:
+        # We only modify the very last row's 'Close'
+        # Note: We must be careful not to break the dataframe for other logic if it's shared
+        # But here we are checking the local 'df'. 
+        
+        # Adjust last Close
+        df.iloc[-1, df.columns.get_loc('Close')] = override_last_close
+        
+        # Also adjust High/Low if they are exceeded by Current
+        if override_last_close > df.iloc[-1]['High']:
+             df.iloc[-1, df.columns.get_loc('High')] = override_last_close
+        if override_last_close < df.iloc[-1]['Low']:
+             df.iloc[-1, df.columns.get_loc('Low')] = override_last_close
+        
+    # 3. Normalize Features (12 channels)
+    eps = 1e-8
+    
+    df['F_C_5'] = df['Close'] / (df['MA5'] + eps)
+    df['F_H_5'] = df['High'] / (df['MA5'] + eps)
+    df['F_L_5'] = df['Low'] / (df['MA5'] + eps)
+    df['F_V_5'] = df['Volume'] / (df['VolMA5'] + eps)
+    
+    df['F_C_20'] = df['Close'] / (df['MA20'] + eps)
+    df['F_H_20'] = df['High'] / (df['MA20'] + eps)
+    df['F_L_20'] = df['Low'] / (df['MA20'] + eps)
+    df['F_V_20'] = df['Volume'] / (df['VolMA20'] + eps)
+    
+    df['F_C_60'] = df['Close'] / (df['MA60'] + eps)
+    df['F_H_60'] = df['High'] / (df['MA60'] + eps)
+    df['F_L_60'] = df['Low'] / (df['MA60'] + eps)
+    df['F_V_60'] = df['Volume'] / (df['VolMA60'] + eps)
+    
+    feature_cols = [
+        'F_C_5', 'F_H_5', 'F_L_5', 'F_V_5',
+        'F_C_20', 'F_H_20', 'F_L_20', 'F_V_20',
+        'F_C_60', 'F_H_60', 'F_L_60', 'F_V_60'
+    ]
+    
+    return df[feature_cols].values.astype(np.float32)
+
 
 class StockDataset(Dataset):
     def __init__(self, data_frames, input_window=60, future_window=60, price_range=(0, 5), num_bins=100):

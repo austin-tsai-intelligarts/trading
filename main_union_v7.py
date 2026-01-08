@@ -34,6 +34,163 @@ except ImportError:
 from math import log, sqrt, exp
 from scipy.stats import norm
 
+# --- ML Model Integration ---
+import torch
+import pandas as pd
+import numpy as np
+import sys
+# Ensure current dir is in path to find modules
+sys.path.append(os.getcwd())
+try:
+    from stock_model import StockProbabilityModel
+    from stock_data_loader import preprocess_dataframe
+    MODEL_AVAILABLE = True
+except ImportError:
+    print("Warning: ML modules not found. Model features will be disabled.")
+    MODEL_AVAILABLE = False
+
+GLOBAL_MODEL = None
+
+def load_ml_model():
+    global GLOBAL_MODEL
+    if not MODEL_AVAILABLE:
+        return
+    
+    if GLOBAL_MODEL is not None:
+        return
+
+    try:
+        device = torch.device('cpu') # Inference on CPU is fine/safer for threaded IB apps
+        model = StockProbabilityModel().to(device)
+        model_path = "best_stock_model.pth"
+        if os.path.exists(model_path):
+            model.load_state_dict(torch.load(model_path, map_location=device))
+            model.eval()
+            GLOBAL_MODEL = model
+            print(f"[ML] Model loaded from {model_path}")
+        else:
+            print(f"[ML] Model file {model_path} not found.")
+    except Exception as e:
+        print(f"[ML] Failed to load model: {e}")
+
+def get_stock_prediction(ib: IB, contract: Stock, current_price: float = -1.0) -> Tuple[Optional[np.ndarray], float]:
+    """
+    Returns: (probability_map, ref_ma5)
+    probability_map: (60, 100) numpy array
+    ref_ma5: float (the denominator used for normalization)
+    """
+    if GLOBAL_MODEL is None:
+        return None, 1.0
+
+    print(f"[ML] Fetching data for {contract.symbol}...")
+    bars = ib.reqHistoricalData(
+        contract,
+        endDateTime='',
+        durationStr='1 Y',
+        barSizeSetting='1 day',
+        whatToShow='TRADES',
+        useRTH=1,
+        formatDate=1,
+        keepUpToDate=False
+    )
+    if not bars:
+        return None, 1.0
+
+    # Convert to DF
+    df = util.df(bars)
+    # IB cols: date, open, high, low, close, volume, average, barCount
+    # Map to loader expectation: Open, High, Low, Close, Volume
+    rename_map = {
+        'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close', 'volume': 'Volume'
+    }
+    df.rename(columns=rename_map, inplace=True)
+    if 'date' in df.columns:
+        df['Date'] = pd.to_datetime(df['date'])
+        df.set_index('Date', inplace=True)
+
+    # Compute Reference MA5 (last row) using same logic as loader
+    # Loader calculates rolling MA5 on the whole series.
+    # We duplicate clean derivation here to ensure sync.
+    df['MA5_Ref'] = df['Close'].rolling(window=5).mean()
+    if len(df) < 5: return None, 1.0
+    ref_ma5 = df['MA5_Ref'].iloc[-1]
+
+    # Preprocess with override
+    features = preprocess_dataframe(df, override_last_close=current_price) # (N, 12)
+    if features is None or len(features) < 60:
+        print(f"[ML] Insufficient data length: {len(features) if features is not None else 0}")
+        return None, 1.0
+
+    # Take last 60 steps
+    input_seq = features[-60:] # (60, 12)
+    input_tensor = torch.tensor(input_seq, dtype=torch.float32).unsqueeze(0) # (1, 60, 12)
+
+    try:
+        with torch.no_grad():
+            logits = GLOBAL_MODEL(input_tensor)
+            probs = torch.sigmoid(logits).squeeze(0).numpy() # (60, 100)
+        return probs, ref_ma5
+    except Exception as e:
+        print(f"[ML] Inference failed: {e}")
+        return None, 1.0
+
+def get_prob_below(probs: np.ndarray, ref_ma5: float, strike: float, dte: int, min_r=0, max_r=5, bins=100) -> float:
+    """
+    Calculate Prob(Price < Strike) at dte.
+    """
+    if probs is None: 
+        return -1.0 # Indicator for N/A
+    
+    # Clamp day index (0..59)
+    day_idx = min(dte, 60) - 1
+    if day_idx < 0: day_idx = 0
+    
+    target_ratio = strike / ref_ma5
+    
+    # If target ratio is outside our grid, handle edge cases
+    if target_ratio <= min_r: return 0.0
+    if target_ratio >= max_r: return 1.0 # Should be 1.0 technically if strike is way above max price? Yes, Prob(P < Strike) -> 1.
+    
+    # Bins
+    bin_edges = np.linspace(min_r, max_r, bins + 1)
+    # bin_ends[i] is the upper bound of bin i
+    bin_ends = bin_edges[1:]
+    
+    # Sum prob of bins fully below target
+    # This is a discrete approximation
+    mask = bin_ends <= target_ratio
+    prob = np.sum(probs[day_idx][mask])
+    
+    return float(prob)
+
+def calculate_expected_loss(probs: np.ndarray, ref_ma5: float, strike: float, dte: int, min_r=0, max_r=5, bins=100) -> float:
+    """
+    Calculate Expected Loss (Risk) per share: E[max(0, Strike - S_T)]
+    Expected Value for Sell Put = Premium - Expected Loss
+    """
+    if probs is None: return 0.0
+    
+    day_idx = min(dte, 60) - 1
+    if day_idx < 0: day_idx = 0
+    
+    # Prob distribution for the specific day
+    day_probs = probs[day_idx] # (100,)
+    
+    # Bin centers as ratios
+    bin_edges = np.linspace(min_r, max_r, bins + 1)
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
+    
+    # Implied prices at bin centers
+    bin_prices = bin_centers * ref_ma5
+    
+    # Loss at each bin: max(0, Strike - Price)
+    losses = np.maximum(0.0, strike - bin_prices)
+    
+    # Weighted sum
+    exp_loss = np.sum(day_probs * losses)
+    return float(exp_loss)
+
+
 
 # =========================
 # Config / Defaults
@@ -615,7 +772,9 @@ def analyze_candidates(
     hv_1w: float,
     hv_6m: float,
     iv_rank_info: Tuple[float, float, float],
-    earnings_date: Optional[datetime.date]
+    earnings_date: Optional[datetime.date],
+    ml_probs: Optional[np.ndarray] = None,
+    ref_ma5: float = 1.0
 ) -> List[Dict]:
     results: List[Dict] = []
     ensure_ib_connected(ib, context="analyze_candidates:init")
@@ -729,6 +888,30 @@ def analyze_candidates(
             win_prob = pop
             kelly = calculate_kelly_fraction(annualized, RISK_FREE_RATE, win_prob, iv, hv_1w, hv_6m)
 
+            kelly_ml = 0.0
+            prob_below = -1.0
+            expected_loss = 0.0
+            ev = 0.0
+            ev_yield = 0.0
+
+            if ml_probs is not None:
+                prob_below = get_prob_below(ml_probs, ref_ma5, float(opt.strike), dte)
+                if prob_below >= 0:
+                    win_prob_ml = 1.0 - prob_below
+                    kelly_ml = calculate_kelly_fraction(annualized, RISK_FREE_RATE, win_prob_ml, iv, hv_1w, hv_6m)
+                    
+                    # Expected Value calc
+                    expected_loss = calculate_expected_loss(ml_probs, ref_ma5, float(opt.strike), dte)
+                    # EV = Premium - ExpLoss. (Bid is per share premium)
+                    ev = bid - expected_loss
+                    # EV Yield: Return on Risk (Strike or Margin?) Usually Return on Capital. 
+                    # If Cash Secured Put: Capital = Strike. 
+                    # If Margin: Capital = ~20% of Strike. 
+                    # Let's use Return on Strike for conservatism (ROA), or maybe just EV raw.
+                    # User asked for "5% profit rate". Maybe (EV / Strike)? 
+                    if float(opt.strike) > 0:
+                        ev_yield = ev / float(opt.strike)
+
             vol_risk = max(iv, hv_1w, hv_6m)
             sharpe = (annualized - RISK_FREE_RATE) / vol_risk if vol_risk > 0.01 else 0.0
 
@@ -781,6 +964,11 @@ def analyze_candidates(
                 "is_delta_est": is_delta_est,
                 "earn": earnings_collision,
                 "kelly": kelly,
+                "kelly_ml": kelly_ml,
+                "prob_below": prob_below,
+                "expected_loss": expected_loss,
+                "ev": ev,
+                "ev_yield": ev_yield,
                 "open_interest": oi,
             })
 
@@ -1035,7 +1223,11 @@ def scan_one_symbol(ib: IB, symbol: str, top_n: int) -> Tuple[List[Dict], float,
         return [], hv_val, earnings_date, hv_1w, hv_6m, price, (iv_low, iv_high, iv_curr_hist)
 
     print(f"\nAnalyzing candidates for {symbol} (Price: {price:.2f}) ...")
-    ranked = analyze_candidates(ib, symbol, candidates, price, hv_1w, hv_6m, (iv_low, iv_high, iv_curr_hist), earnings_date)
+    
+    # Get ML Prediction (with live price override)
+    ml_probs, ref_ma5 = get_stock_prediction(ib, stk, current_price=price)
+    
+    ranked = analyze_candidates(ib, symbol, candidates, price, hv_1w, hv_6m, (iv_low, iv_high, iv_curr_hist), earnings_date, ml_probs, ref_ma5)
 
     # Console table (top N)  <-- DO NOT CHANGE
     print(f"\n====== Sell Put Recommendations for {symbol} (Price: {price:.2f}) ======")
@@ -1052,12 +1244,12 @@ def scan_one_symbol(ib: IB, symbol: str, top_n: int) -> Tuple[List[Dict], float,
     header = (
         f"{'Expiry':<10} | {'DTE':<4} | {'Strike':<8} | {'Bid(Src)':<16} | "
         f"{'Ann%':<6} | {'Ideal':<8} | {'Ratio':<6} | {'IVR':<5} | {'IV':<7} | {'HV':<7} | {'Delta':<8} | "
-        f"{'Shp':<5} | {'T/D':<6} | {'Th%':<6} | {'Kelly%':<7}"
+        f"{'Shp':<5} | {'T/D':<6} | {'Th%':<6} | {'Kelly':<6} | {'K-ML':<6} | {'EV%':<6}"
     )
     sub_header = (
         f"{'':<10} | {'':<4} | {'':<8} | {'':<16} | "
         f"{'>15%':<6} | {'':<8} | {'>1.0':<6} | {'>30':<5} | {'>HV':<7} | {'':<7} | {'<0.30':<8} | "
-        f"{'':<5} | {'>0.4':<6} | {'High':<6} | {'High':<7}"
+        f"{'':<5} | {'>0.4':<6} | {'High':<6} | {'High':<6} | {'High':<6} | {'>0':<6}"
     )
     print(header)
     print(sub_header)
@@ -1069,6 +1261,8 @@ def scan_one_symbol(ib: IB, symbol: str, top_n: int) -> Tuple[List[Dict], float,
         ann_str = f"{r['annualized']*100:.1f}"
         th_str = f"{r['theta_yield']*100:.1f}%" if r.get("theta_yield") else "-"
         kelly_str = f"{r['kelly']*100:.1f}%"
+        kelly_ml_str = f"{r.get('kelly_ml', 0.0)*100:.1f}%"
+        ev_str = f"{r.get('ev_yield', 0.0)*100:.2f}%"
         ideal_str = f"{r.get('ideal_bid', 0.0):.2f}"
         ratio_str = f"{r.get('ratio', 0.0):.2f}"
         td_str = f"{r['td_ratio']:.2f}"
@@ -1080,7 +1274,7 @@ def scan_one_symbol(ib: IB, symbol: str, top_n: int) -> Tuple[List[Dict], float,
         row = (
             f"{r['expiry']:<10} | {r['dte']:<4} | {r['strike']:<8.1f} | {price_content} | "
             f"{ann_str:<6} | {ideal_str:<8} | {ratio_str:<6} | {r['ivr']:<5.0f} | {iv_str:<7} | {hv_val:<7.2f} | {delta_str:<8} | "
-            f"{r['sharpe']:<5.2f} | {td_str:<6} | {th_str:<6} | {kelly_str:<7}"
+            f"{r['sharpe']:<5.2f} | {td_str:<6} | {th_str:<6} | {kelly_str:<6} | {kelly_ml_str:<6} | {ev_str:<6}"
         )
 
         perfect = is_perfect_candidate(r, hv_val)
@@ -1097,6 +1291,7 @@ def scan_one_symbol(ib: IB, symbol: str, top_n: int) -> Tuple[List[Dict], float,
 
 
 def main():
+    load_ml_model()
     util.patchAsyncio()
 
     parser = argparse.ArgumentParser(description="Union Sell Put Scanner (v3) - multi-symbol + output candidate.txt")

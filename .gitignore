@@ -7,3 +7,5 @@ __pycache__/
 order_history.jsonl
 volume_history.json
 .DS_Store
+
+data_cache/
