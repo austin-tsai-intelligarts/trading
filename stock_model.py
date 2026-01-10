@@ -19,55 +19,82 @@ class PositionalEncoding(nn.Module):
         return x
 
 class StockProbabilityModel(nn.Module):
-    def __init__(self, input_dim=12, d_model=128, nhead=4, num_layers=2, future_window=60, num_bins=100):
+    def __init__(self, input_dim=7, d_model=256, nhead=4, num_layers=4, future_window=60, num_bins=500, dropout=0.1):
         super(StockProbabilityModel, self).__init__()
         self.future_window = future_window
         self.num_bins = num_bins
         self.d_model = d_model
         
-        # 1. Input Projection
+        # 1. Input Projection (Encoder)
         self.input_proj = nn.Linear(input_dim, d_model)
         
         # 2. Positional Encoding
         self.pos_encoder = PositionalEncoding(d_model)
         
         # 3. Transformer Encoder
-        encoder_layers = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead, dim_feedforward=512, dropout=0.1, batch_first=True)
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layers, num_layers=num_layers)
+        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead, dim_feedforward=512, dropout=0.1, batch_first=True)
+        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
         
-        # 4. Decoder / Output Head
-        # We take the entire sequence output of the transformer (Batch, 60, d_model)
-        # Flatten it to (Batch, 60 * d_model) and project to (Batch, 60 * 100)
-        # Or we can just use a dense layer on each time step?
-        # Since we are predicting a future Map from a Past Sequence, the mapping isn't necessarily 1-to-1 timestep wise.
-        # But a common approach for "Seq-to-Map" is to flatten the encoded representation.
+        # 4. Target Projection (Decoder Input)
+        # For AR generation, we input the previous step's probability distribution (Dense Vector)
+        # Input: (Batch, T, Num_Bins=500+1) -> Output: (Batch, T, d_model)
+        # 500 bins + 1 dimension for BOS flag
+        self.tgt_proj = nn.Linear(num_bins + 1, d_model)
         
+        
+        # 5. Transformer Decoder
+        # Decoder attends to itself (Self-Attn) and to the Encoder Memory (Cross-Attn)
+        decoder_layer = nn.TransformerDecoderLayer(d_model=d_model, nhead=nhead, dim_feedforward=512, dropout=0.1, batch_first=True)
+        self.transformer_decoder = nn.TransformerDecoder(decoder_layer, num_layers=num_layers)
+        
+        # 6. Output Head
+        # Projects each decoder time step to the bin distribution
         self.output_head = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(60 * d_model, 2048),
+            nn.Linear(d_model, 512),
             nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(2048, future_window * num_bins)
+            nn.Dropout(0.1),
+            nn.Linear(512, num_bins)
         )
         
-        self.sigmoid = nn.Sigmoid()
+        # 7. RetinaNet Initialization - DISABLED for Overfit Test with BCE
+        # Standard initialization allows faster movement from 0.5
+        # prior_prob = 0.01
+        # bias_value = -math.log((1 - prior_prob) / prior_prob)
+        # last_layer = self.output_head[3]
+        # nn.init.constant_(last_layer.bias, bias_value)
+        # nn.init.normal_(last_layer.weight, std=0.01)
 
-    def forward(self, x):
-        # x shape: (Batch, Sequence=60, Features=7)
+    def generate_square_subsequent_mask(self, sz, device):
+        mask = (torch.triu(torch.ones((sz, sz), device=device)) == 1).transpose(0, 1)
+        mask = mask.float().masked_fill(mask == 0, float('-inf')).masked_fill(mask == 1, float(0.0))
+        return mask
+
+    def forward(self, src, tgt):
+        # src: (Batch, Seq_Len_In, Features)
+        # tgt: (Batch, Seq_Len_Out) -> These are Token IDs (0..499)
         
-        # Project features
-        x = self.input_proj(x)
-        x = x * math.sqrt(self.d_model)
-        x = self.pos_encoder(x)
+        # --- ENCODER ---
+        src = self.input_proj(src)
+        src = src * math.sqrt(self.d_model)
+        src = self.pos_encoder(src)
+        memory = self.transformer_encoder(src)
         
-        # Transformer encoding
-        # output: (Batch, Seq=60, d_model)
-        encoded = self.transformer_encoder(x)
+        # --- DECODER ---
+        # 1. Project Target Vectors (Dense Input)
+        tgt = self.tgt_proj(tgt)
+        tgt = tgt * math.sqrt(self.d_model)
+        tgt = self.pos_encoder(tgt) # Add PE to Target Sequence
         
-        # Project to output map
-        flat_out = self.output_head(encoded) # (Batch, 6000)
+        # 2. Causal Mask
+        seq_len = tgt.size(1)
+        tgt_mask = self.generate_square_subsequent_mask(seq_len, src.device)
         
-        # Reshape to (Batch, 60, 100)
-        output = flat_out.view(-1, self.future_window, self.num_bins)
+        # 3. Decode
+        # memory is (Batch, SrcLen, d_model)
+        # tgt is (Batch, TgtLen, d_model)
+        decoder_out = self.transformer_decoder(tgt, memory, tgt_mask=tgt_mask)
+        
+        # --- OUTPUT ---
+        output = self.output_head(decoder_out)
         
         return output

@@ -153,6 +153,8 @@ def download_data(tickers, start_date=None, end_date=None, cache_dir="data_cache
         features = preprocess_dataframe(df)
         if features is None:
              continue
+
+        data_frames[ticker] = df
         
         # We need to reconstruct the dataframe to store it? 
         # Actually download_data returns the DF with features added in the original code.
@@ -247,7 +249,7 @@ def preprocess_dataframe(df, override_last_close=None):
 
 
 class StockDataset(Dataset):
-    def __init__(self, data_frames, input_window=60, future_window=60, price_range=(0, 5), num_bins=100):
+    def __init__(self, data_frames, input_window=60, future_window=60, price_range=(0.5, 2.0), num_bins=500):
         self.samples = []
         self.input_window = input_window
         self.future_window = future_window
@@ -256,30 +258,69 @@ class StockDataset(Dataset):
         self.num_bins = num_bins
         self.bin_size = (self.max_price - self.min_price) / self.num_bins
         
-        # Define feature column names in order
-        self.feature_cols = [
-            'F_C_5', 'F_H_5', 'F_L_5', 'F_V_5',
-            'F_C_20', 'F_H_20', 'F_L_20', 'F_V_20',
-            'F_C_60', 'F_H_60', 'F_L_60', 'F_V_60'
-        ]
+        # Define feature column names (Logic changed: Generated on the fly)
+        # 1. C/BaseMA5, 2. H/BaseMA5, 3. L/BaseMA5, 4. V/DailyVolMA5
+        # 5. MA5/BaseMA5, 6. MA20/BaseMA5, 7. MA60/BaseMA5
+        self.feature_cols = ['Close', 'High', 'Low', 'Volume', 'MA5', 'MA20', 'MA60', 'VolMA5']
         
         # Pre-process samples
         for ticker, df in data_frames.items():
-            # Get Features (N, 12)
-            features = df[self.feature_cols].values.astype(np.float32)
+            # Get Raw Values (N, 8)
+            # data order: Close, High, Low, Volume, MA5, MA20, MA60, VolMA5
+            data = df[self.feature_cols].values.astype(np.float32)
             
-            # Get Raw Data for Target Calculation (N, 3) -> High, Low, MA5
-            # We need raw MA5 to normalize the future raw High/Low
-            raw_data = df[['High', 'Low', 'MA5']].values.astype(np.float32)
+            # Needed for Target (High, Low, MA5) - Already in data
+            # col indices: C=0, H=1, L=2, V=3, MA5=4, MA20=5, MA60=6, VolMA5=7
             
-            num_days = len(features)
+            num_days = len(data)
             required_len = input_window + future_window
             
+            # Vectorized window generation might be memory heavy, loop is safer for logic
             for i in range(num_days - required_len + 1):
+                # Window Data
+                window_data = data[i : i + input_window] # (60, 8)
+                
+                # Base MA5 (Last step of Input)
+                base_ma5 = window_data[-1, 4] # MA5 is index 4
+                if base_ma5 == 0: base_ma5 = 1.0 # Safety
+                
+                # Normalize Features
+                # 1. Price Features (C, H, L, MA5, MA20, MA60) / BaseMA5
+                # Indices: 0, 1, 2, 4, 5, 6
+                # MODE COLLAPSE FIX: Center and Scale Inputs
+                # (Ratio - 1.0) * 10
+                # Old: ~1.0. New: 0.0 for flat, +/- 0.5 for 5% move.
+                # CLIP to avoid Inf/NaN: [-10, 10] covers +/- 100% moves.
+                feats_price = (window_data[:, [0, 1, 2, 4, 5, 6]] / base_ma5 - 1.0) * 10.0
+                feats_price = np.clip(feats_price, -10.0, 10.0)
+                
+                # 2. Volume Feature (V / DailyVolMA5)
+                # Volume=3, VolMA5=7
+                # Volume is already a ratio ~1.0. Apply similar scaling?
+                # Maybe just log? Or (Ratio - 1). 
+                # Let's do (Ratio - 1) * 1 for Volume, or * 5? Volume is noisy.
+                # Let's just Center it: (Ratio - 1).
+                vol_mav = window_data[:, 7] + 1e-8
+                feat_vol = (window_data[:, 3] / vol_mav) - 1.0
+                feat_vol = np.clip(feat_vol, -10.0, 10.0)
+                feat_vol = feat_vol[:, None] # (60, 1)
+                
+                # Combine: (60, 6) + (60, 1) -> (60, 7)
+                # Order: C, H, L, MA5, MA20, MA60, Vol(Stationary)
+                input_feat = np.concatenate([feats_price, feat_vol], axis=1)
+                
+                # Target Raw
+                target_raw = data[i + input_window : i + input_window + future_window, [1, 2, 4]] # High, Low, MA5
+                
                 self.samples.append({
-                    'input_feat': features[i : i + input_window],        # (60, 12)
-                    'target_raw': raw_data[i + input_window : i + input_window + future_window], # (60, 3) High, Low, MA5
-                    'base_ma5': raw_data[i + input_window - 1, 2]         # scalar: MA5 of last input day
+                    'input_feat': input_feat,        # (60, 7)
+                    'target_raw': target_raw,        # (60, 3) High, Low, MA5
+                    'base_ma5': base_ma5,            # scalar
+                    'meta': {
+                        'ticker': ticker,
+                        'index': i,
+                        'date': df.index[i + input_window - 1]
+                    }
                 })
 
     def __len__(self):
@@ -313,12 +354,21 @@ class StockDataset(Dataset):
         bin_ends = bin_edges[1:] 
         
         daily_coverage = (lows < bin_ends) & (highs > bin_starts)
-        cumulative_counts = np.cumsum(daily_coverage, axis=0) 
-        day_indices = np.arange(1, self.future_window + 1)[:, None]
         
-        target_map = cumulative_counts / day_indices
+        # Target is 1.0 if the price range touches the bin on Day T.
+        target_map = daily_coverage.astype(np.float32)
         
-        return input_tensor, torch.tensor(target_map, dtype=torch.float32)
+        # --- NEW for AR Model: Generate Token IDs (Center of Range) ---
+        norm_center = (norm_future_high + norm_future_low) / 2.0
+        # Digitize returns 1-based index for bins, we need 0-based
+        # bin_edges has 501 elements. 
+        # indices will be 1..500. We shift to 0..499
+        target_indices = np.digitize(norm_center, bin_edges) - 1
+        # Clip to ensure valid range 0..499
+        target_indices = np.clip(target_indices, 0, self.num_bins - 1)
+        
+        # Return: Input, Heatmap (for vis), TokenIDs (for AR training)
+        return input_tensor, torch.tensor(target_map, dtype=torch.float32), torch.tensor(target_indices, dtype=torch.long)
 
 if __name__ == "__main__":
     # Test
